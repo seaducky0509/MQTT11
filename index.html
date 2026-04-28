@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>ESP32 雙模監控中心</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js" type="text/javascript"></script>
+    <style>
+        .status-dot { height: 10px; width: 10px; border-radius: 50%; display: inline-block; }
+        .bg-connected { background-color: #10b981; }
+        .bg-disconnected { background-color: #ef4444; }
+        .bg-mode-send { background-color: #8b5cf6; } 
+        .tab-active { border-bottom: 3px solid #3b82f6; color: #3b82f6; }
+        .tab-inactive { color: #6b7280; }
+        .log-entry { border-left: 3px solid transparent; transition: all 0.2s; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 10px; }
+    </style>
+</head>
+<body class="bg-[#0f172a] text-gray-100 min-h-screen p-3 md:p-8">
+    <div class="max-w-6xl mx-auto">
+        
+        <!-- 分頁導覽 -->
+        <nav class="flex space-x-4 border-b border-gray-800 mb-6 overflow-x-auto">
+            <button onclick="switchTab('serial')" id="tab-serial" class="pb-3 px-1 font-bold tab-active transition-all text-sm md:text-base">串列埠監控 (Serial)</button>
+            <button onclick="switchTab('mqtt')" id="tab-mqtt" class="pb-3 px-1 font-bold tab-inactive transition-all text-sm md:text-base">雲端監控 (MQTT)</button>
+        </nav>
+
+        <!-- ==================== Web Serial 分頁 ==================== -->
+        <div id="content-serial">
+            <!-- 瀏覽器不支援提示 -->
+            <div id="serial-error-msg" class="hidden mb-6 p-4 bg-rose-500/20 border border-rose-500/50 rounded-xl text-rose-200 text-sm">
+                <div class="font-bold mb-1">⚠️ 瀏覽器不支援 Web Serial 功能</div>
+                <p>請使用 Google Chrome 或 Microsoft Edge，並確保在 HTTPS 環境下開啟。</p>
+            </div>
+
+            <!-- 連線設定區 (置頂) -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 mb-6" id="serial-controls">
+                <div class="lg:col-span-7 bg-gray-800 p-5 rounded-xl border border-gray-700 shadow-xl">
+                    <div class="flex justify-between items-center mb-4">
+                        <h2 class="text-[10px] font-bold text-blue-400 uppercase tracking-widest">STEP 1: 裝置連線設定</h2>
+                        <div class="flex items-center space-x-2">
+                            <span id="connectionStatus" class="status-dot bg-disconnected"></span>
+                            <span id="statusText" class="text-[10px] text-gray-400">未連線</span>
+                        </div>
+                    </div>
+                    
+                    <div class="flex flex-col sm:flex-row gap-4">
+                        <div class="flex-1">
+                            <label class="block text-[10px] text-gray-500 mb-1">傳輸鮑率 (BAUD RATE)</label>
+                            <select id="baudRate" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white text-sm outline-none focus:border-blue-500">
+                                <option value="9600">9600</option>
+                                <option value="115200" selected>115200</option>
+                            </select>
+                        </div>
+                        <div class="flex gap-2 items-end">
+                            <button id="connectBtn" onclick="connectSerial()" class="bg-blue-600 hover:bg-blue-500 text-white font-bold px-6 py-2 rounded text-xs transition-all">連接裝置</button>
+                            <button id="disconnectBtn" onclick="disconnectSerial()" disabled class="bg-gray-700 hover:bg-gray-600 text-white font-bold px-6 py-2 rounded text-xs transition-all">斷開</button>
+                        </div>
+                    </div>
+                    
+                    <!-- 指令模式區 -->
+                    <div class="mt-4 pt-4 border-t border-gray-700">
+                        <div class="flex flex-col sm:flex-row gap-3 items-end">
+                            <div class="flex-1 w-full">
+                                <div class="flex justify-between mb-1">
+                                    <label class="text-[10px] text-gray-500 uppercase tracking-tighter">模式切換</label>
+                                    <span id="modeDisplay" class="text-[9px] font-bold text-blue-400">目前：接收模式</span>
+                                </div>
+                                <button id="toggleModeBtn" disabled onclick="toggleMode()" class="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-2 rounded text-[10px] transition-all">
+                                    <span id="modeBtnText">開啟指令傳送模式</span>
+                                </button>
+                            </div>
+                            <div id="sendSection" class="flex-[1.5] w-full opacity-30 pointer-events-none flex gap-2">
+                                <input type="text" id="sendInput" placeholder="輸入指令 (如: AT)..." class="flex-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white outline-none focus:border-purple-500">
+                                <button id="sendBtn" onclick="sendData()" class="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2 rounded text-xs font-bold transition-all active:scale-95">送出</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 記錄區 -->
+                <div class="lg:col-span-5 bg-gray-800 p-5 rounded-xl border border-gray-700 shadow-xl">
+                    <h2 class="text-[10px] font-bold text-emerald-400 mb-4 uppercase tracking-widest">STEP 2: 數據錄製與導出</h2>
+                    <div class="grid grid-cols-2 gap-2 mb-3">
+                        <button id="startRecordBtn" disabled onclick="startRecording()" class="bg-emerald-600/20 text-emerald-400 border border-emerald-600/30 py-2 rounded text-xs font-bold hover:bg-emerald-600/40 transition-all disabled:opacity-50">開始記錄</button>
+                        <button id="stopRecordBtn" disabled onclick="stopRecording()" class="bg-rose-600/20 text-rose-400 border border-rose-600/30 py-2 rounded text-xs font-bold hover:bg-rose-600/40 transition-all disabled:opacity-50">停止</button>
+                    </div>
+                    <button id="exportBtn" disabled onclick="exportCSV()" class="w-full bg-amber-600/80 hover:bg-amber-600 text-white font-bold py-2 rounded text-xs transition-all mb-2 disabled:opacity-50">匯出 CSV 檔案</button>
+                    <div class="text-center text-[10px] text-gray-500" id="recordCount">裝置連線後即可錄製</div>
+                </div>
+            </div>
+
+            <!-- 即時數據圖表 -->
+            <div class="bg-gray-800/50 p-6 rounded-xl border border-gray-700 shadow-2xl h-[400px]">
+                <div class="flex justify-between items-center mb-4">
+                    <h3 class="text-xs font-bold text-gray-400 uppercase tracking-widest">即時趨勢監控</h3>
+                    <div id="currentVal" class="text-3xl font-mono text-blue-400">--</div>
+                </div>
+                <div class="relative h-[300px] w-full">
+                    <canvas id="tempChart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <!-- ==================== MQTT 分頁 ==================== -->
+        <div id="content-mqtt" class="hidden">
+            <!-- 頂部設定區 -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 mb-6">
+                <!-- MQTT 連線設定 -->
+                <div class="lg:col-span-8 bg-gray-800 p-5 rounded-xl border border-gray-700 shadow-xl">
+                    <div class="flex justify-between items-center mb-3 border-b border-gray-700 pb-2">
+                        <h2 class="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">MQTT Broker 設定</h2>
+                        <div class="flex items-center gap-2">
+                            <span id="mqttStatusDot" class="status-dot bg-disconnected"></span>
+                            <span id="mqttStatusText" class="text-[10px] text-gray-400">未連線</span>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div class="sm:col-span-2">
+                            <label class="block text-[9px] text-gray-500 mb-1">BROKER HOST (WSS)</label>
+                            <input type="text" id="mqttHost" value="broker.emqx.io" class="w-full bg-gray-900 border border-gray-700 rounded p-2 text-xs text-white outline-none focus:border-indigo-500">
+                        </div>
+                        <div>
+                            <label class="block text-[9px] text-gray-500 mb-1">PORT</label>
+                            <input type="number" id="mqttPort" value="8084" class="w-full bg-gray-900 border border-gray-700 rounded p-2 text-xs text-white outline-none focus:border-indigo-500">
+                        </div>
+                    </div>
+                    <div class="flex gap-2 mt-4">
+                        <button id="mqttConnectBtn" onclick="mqttConnect()" class="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded text-xs font-bold transition-all active:scale-95">連線到伺服器</button>
+                        <button id="mqttDisconnectBtn" onclick="mqttDisconnect()" disabled class="bg-gray-700 hover:bg-gray-600 text-white px-6 py-2 rounded text-xs font-bold transition-all active:scale-95">中斷</button>
+                    </div>
+                </div>
+
+                <!-- 指令發佈區 -->
+                <div class="lg:col-span-4 bg-gray-800 p-5 rounded-xl border border-gray-700 shadow-xl">
+                    <h2 class="text-[10px] font-bold text-purple-400 mb-3 uppercase tracking-widest border-b border-gray-700 pb-2">雲端指令發佈</h2>
+                    <input type="text" id="pubTopic" class="w-full bg-gray-900 border border-gray-700 rounded p-2 text-xs text-white outline-none focus:border-purple-500 mb-2" placeholder="主題 (Topic)">
+                    <div class="flex gap-2">
+                        <input id="pubMsg" class="flex-1 bg-gray-900 border border-gray-700 rounded p-2 text-xs text-white outline-none focus:border-purple-500" placeholder="訊息...">
+                        <button id="mqttPubBtn" onclick="mqttPublish()" disabled class="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2 rounded text-xs font-bold transition-all">發送</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 監控面板 -->
+            <div class="flex justify-between items-center mb-4">
+                <h3 class="text-sm font-bold text-white">即時監控看板</h3>
+                <button onclick="addMonitorCard()" class="bg-gray-700 hover:bg-gray-600 text-[10px] font-bold py-1.5 px-3 rounded border border-gray-600 transition-all">
+                    + 新增監控卡片
+                </button>
+            </div>
+
+            <div id="mqttGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6"></div>
+
+            <!-- 日誌區 -->
+            <div class="bg-gray-800/40 rounded-xl border border-gray-700 flex flex-col h-[250px] overflow-hidden shadow-xl">
+                <div class="p-2 px-3 border-b border-gray-700 flex justify-between items-center bg-gray-800/60">
+                    <span class="text-[10px] font-bold text-gray-400 uppercase">雲端通訊日誌</span>
+                    <button onclick="clearMqttLog()" class="text-[9px] text-gray-600 hover:text-white uppercase">Clear</button>
+                </div>
+                <div id="mqttLog" class="flex-1 font-mono text-[10px] overflow-y-auto p-3 space-y-1"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- MQTT 卡片範本 -->
+    <template id="mqttCardTemplate">
+        <div class="monitor-card bg-gray-800/60 border border-gray-700 p-4 rounded-xl relative group transition-all hover:border-indigo-500 shadow-md">
+            <button onclick="this.parentElement.remove()" class="absolute top-2 right-2 bg-gray-700/50 hover:bg-rose-600 text-white w-5 h-5 rounded-full text-[10px] opacity-0 group-hover:opacity-100 transition-all">✕</button>
+            <input type="text" placeholder="數據名稱" class="card-name bg-transparent border-b border-gray-700 focus:border-indigo-500 outline-none text-xs font-bold text-gray-400 w-full mb-3 pb-1">
+            <div class="flex gap-1 mb-4">
+                <input type="text" placeholder="主題" class="card-topic bg-gray-900 border border-gray-700 rounded px-2 py-1 text-[10px] flex-1 text-indigo-300 outline-none">
+                <button onclick="subscribeFromCard(this)" class="bg-indigo-600/20 text-indigo-400 border border-indigo-600/30 px-2 py-1 rounded text-[9px] font-bold">訂閱</button>
+            </div>
+            <div class="flex flex-col items-center py-2">
+                <div class="card-value text-3xl font-mono text-emerald-400">--</div>
+                <div class="text-[8px] text-gray-600 mt-2 uppercase card-time">尚未監聽</div>
+            </div>
+        </div>
+    </template>
+
+    <script>
+        let port = null, reader = null, keepReading = false, chart;
+        let isConnected = false, isRecording = false, isSendMode = false;
+        let recordedData = [];
+        let mqttClient = null;
+
+        window.onload = () => {
+            initChart();
+            if (!("serial" in navigator)) {
+                document.getElementById('serial-error-msg').classList.remove('hidden');
+                document.getElementById('serial-controls').classList.add('opacity-50', 'pointer-events-none');
+            }
+            // 預設兩張卡片
+            addMonitorCard("感測器 A", "");
+            addMonitorCard("感測器 B", "");
+        };
+
+        function switchTab(tab) {
+            document.getElementById('content-serial').classList.toggle('hidden', tab !== 'serial');
+            document.getElementById('content-mqtt').classList.toggle('hidden', tab !== 'mqtt');
+            document.getElementById('tab-serial').className = `pb-3 px-1 font-bold transition-all text-sm md:text-base ${tab === 'serial' ? 'tab-active' : 'tab-inactive'}`;
+            document.getElementById('tab-mqtt').className = `pb-3 px-1 font-bold transition-all text-sm md:text-base ${tab === 'mqtt' ? 'tab-active' : 'tab-inactive'}`;
+            if(tab === 'serial' && chart) setTimeout(() => chart.resize(), 50);
+        }
+
+        // --- Web Serial 邏輯 ---
+        async function connectSerial() {
+            try {
+                port = await navigator.serial.requestPort();
+                const baud = parseInt(document.getElementById('baudRate').value);
+                await port.open({ baudRate: baud });
+                keepReading = true;
+                setConnectedUI(true);
+                readLoop();
+            } catch (err) { console.error(err); }
+        }
+
+        async function readLoop() {
+            while (port && port.readable && keepReading) {
+                const textDecoder = new TextDecoderStream();
+                const readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+                reader = textDecoder.readable.getReader();
+                try {
+                    let buffer = "";
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done || !keepReading) break;
+                        buffer += value;
+                        if (buffer.includes('\n')) {
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop();
+                            lines.forEach(line => {
+                                const val = parseFloat(line.trim());
+                                if (!isNaN(val)) updateChart(val);
+                            });
+                        }
+                    }
+                } catch (e) {
+                    console.error("Read Error:", e);
+                } finally {
+                    reader.releaseLock();
+                }
+            }
+        }
+
+        async function toggleMode() {
+            if (!isConnected) return;
+            isSendMode = !isSendMode;
+            if (isSendMode) {
+                keepReading = false;
+                if (reader) await reader.cancel();
+                document.getElementById('modeBtnText').innerText = "切換回接收模式";
+                document.getElementById('modeDisplay').innerText = "目前：傳送指令模式";
+                document.getElementById('sendSection').classList.remove('opacity-30', 'pointer-events-none');
+                document.getElementById('connectionStatus').className = 'status-dot bg-mode-send';
+            } else {
+                keepReading = true;
+                document.getElementById('modeBtnText').innerText = "開啟指令傳送模式";
+                document.getElementById('modeDisplay').innerText = "目前：接收模式";
+                document.getElementById('sendSection').classList.add('opacity-30', 'pointer-events-none');
+                document.getElementById('connectionStatus').className = 'status-dot bg-connected';
+                readLoop();
+            }
+        }
+
+        async function sendData() {
+            if (!port?.writable) return;
+            const input = document.getElementById('sendInput');
+            const writer = port.writable.getWriter();
+            await writer.write(new TextEncoder().encode(input.value + "\r\n"));
+            writer.releaseLock();
+            input.value = "";
+        }
+
+        function setConnectedUI(connected) {
+            isConnected = connected;
+            document.getElementById('statusText').innerText = connected ? "已連線" : "未連線";
+            document.getElementById('connectionStatus').className = `status-dot ${connected ? 'bg-connected' : 'bg-disconnected'}`;
+            
+            // 按鈕狀態控制
+            document.getElementById('connectBtn').disabled = connected;
+            document.getElementById('disconnectBtn').disabled = !connected;
+            document.getElementById('toggleModeBtn').disabled = !connected;
+            
+            // 修正：連線成功後啟用開始記錄按鈕，斷線則禁用
+            document.getElementById('startRecordBtn').disabled = !connected;
+            
+            if(!connected) {
+                document.getElementById('sendSection').classList.add('opacity-30', 'pointer-events-none');
+                document.getElementById('modeBtnText').innerText = "開啟指令傳送模式";
+                document.getElementById('modeDisplay').innerText = "目前：接收模式";
+                document.getElementById('stopRecordBtn').disabled = true;
+                document.getElementById('exportBtn').disabled = true;
+                document.getElementById('recordCount').innerText = "裝置連線後即可錄製";
+                isSendMode = false;
+                isRecording = false;
+            }
+        }
+
+        function updateChart(val) {
+            document.getElementById('currentVal').innerText = val.toFixed(1);
+            const time = new Date().toLocaleTimeString([], { hour12: false, second: '2-digit' });
+            chart.data.labels.push(time);
+            chart.data.datasets[0].data.push(val);
+            if (chart.data.labels.length > 50) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+            chart.update('none');
+            if (isRecording) {
+                recordedData.push({ time: new Date().toISOString(), value: val });
+                document.getElementById('recordCount').innerText = `錄製中: ${recordedData.length} 筆`;
+            }
+        }
+
+        function initChart() {
+            const ctx = document.getElementById('tempChart').getContext('2d');
+            chart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [{ data: [], borderColor: '#3b82f6', backgroundColor: 'rgba(59, 130, 246, 0.1)', borderWidth: 2, tension: 0.3, fill: true, pointRadius: 0 }]
+                },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#1e293b' }, ticks: { color: '#64748b' } }, y: { grid: { color: '#1e293b' }, ticks: { color: '#64748b' } } } }
+            });
+        }
+
+        function startRecording() { 
+            if (!isConnected) return;
+            isRecording = true; 
+            recordedData = []; 
+            document.getElementById('startRecordBtn').disabled = true; 
+            document.getElementById('stopRecordBtn').disabled = false; 
+            document.getElementById('exportBtn').disabled = true;
+            document.getElementById('recordCount').innerText = "錄製中: 0 筆";
+        }
+        
+        function stopRecording() { 
+            isRecording = false; 
+            document.getElementById('startRecordBtn').disabled = false; 
+            document.getElementById('stopRecordBtn').disabled = true; 
+            document.getElementById('exportBtn').disabled = recordedData.length === 0; 
+            document.getElementById('recordCount').innerText = `錄製完成，共 ${recordedData.length} 筆數據`;
+        }
+        
+        function exportCSV() {
+            if (recordedData.length === 0) return;
+            const csv = "Timestamp,Value\n" + recordedData.map(r => `${r.time},${r.value}`).join("\n");
+            const blob = new Blob([csv], { type: 'text/csv' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `serial_data_${Date.now()}.csv`;
+            a.click();
+        }
+
+        async function disconnectSerial() {
+            keepReading = false;
+            if (reader) {
+                try {
+                    await reader.cancel();
+                } catch(e) {}
+                reader = null;
+            }
+            if (port) {
+                try {
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    await port.close();
+                } catch (err) {
+                    console.error("Close Error:", err);
+                }
+                port = null;
+            }
+            setConnectedUI(false);
+        }
+
+        // --- MQTT 邏輯 ---
+        function addMonitorCard(name = "", topic = "") {
+            const grid = document.getElementById('mqttGrid');
+            const temp = document.getElementById('mqttCardTemplate');
+            const clone = temp.content.cloneNode(true);
+            if(name) clone.querySelector('.card-name').value = name;
+            if(topic) clone.querySelector('.card-topic').value = topic;
+            grid.appendChild(clone);
+        }
+
+        function mqttConnect() {
+            const host = document.getElementById('mqttHost').value.trim();
+            const port = parseInt(document.getElementById('mqttPort').value);
+            const clientId = "web_" + Math.random().toString(16).substr(2, 8);
+            mqttClient = new Paho.MQTT.Client(host, port, "/mqtt", clientId);
+            mqttClient.onConnectionLost = (e) => {
+                updateMQTTUI(false);
+                if (e.errorCode !== 0) addMqttLog("System", "連線遺失: " + e.errorMessage, "error");
+            };
+            mqttClient.onMessageArrived = (msg) => {
+                document.querySelectorAll('.monitor-card').forEach(card => {
+                    if (card.querySelector('.card-topic').value.trim() === msg.destinationName) {
+                        card.querySelector('.card-value').innerText = msg.payloadString;
+                        card.querySelector('.card-time').innerText = "Last: " + new Date().toLocaleTimeString();
+                    }
+                });
+                addMqttLog(msg.destinationName, msg.payloadString, "data");
+            };
+            mqttClient.connect({
+                timeout: 5, useSSL: true, onSuccess: () => {
+                    updateMQTTUI(true);
+                    addMqttLog("MQTT", "連線成功", "success");
+                }, onFailure: (err) => {
+                    addMqttLog("Error", err.errorMessage, "error");
+                }
+            });
+        }
+
+        function mqttDisconnect() { if (mqttClient?.isConnected()) mqttClient.disconnect(); updateMQTTUI(false); }
+
+        function subscribeFromCard(btn) {
+            const topic = btn.closest('.monitor-card').querySelector('.card-topic').value.trim();
+            if (mqttClient?.isConnected() && topic) {
+                mqttClient.subscribe(topic);
+                addMqttLog("Sub", topic, "success");
+                btn.closest('.monitor-card').querySelector('.card-time').innerText = "已訂閱";
+            }
+        }
+
+        function mqttPublish() {
+            const t = document.getElementById('pubTopic').value.trim();
+            const m = document.getElementById('pubMsg').value;
+            if (!t || !mqttClient?.isConnected()) return;
+            const msg = new Paho.MQTT.Message(m);
+            msg.destinationName = t;
+            mqttClient.send(msg);
+            addMqttLog("Pub", `[${t}] ${m}`, "success");
+        }
+
+        function updateMQTTUI(connected) {
+            document.getElementById('mqttStatusText').innerText = connected ? "已連線" : "未連線";
+            document.getElementById('mqttStatusDot').className = `status-dot ${connected ? 'bg-connected' : 'bg-disconnected'}`;
+            document.getElementById('mqttConnectBtn').disabled = connected;
+            document.getElementById('mqttDisconnectBtn').disabled = !connected;
+            document.getElementById('mqttPubBtn').disabled = !connected;
+        }
+
+        function addMqttLog(src, msg, type) {
+            const log = document.getElementById('mqttLog');
+            const div = document.createElement('div');
+            div.className = "log-entry py-0.5 border-l-2 pl-2 " + (type==='error'?'border-red-500':type==='success'?'border-emerald-500':'border-blue-500');
+            div.innerHTML = `<span class="text-gray-600 mr-2">${new Date().toLocaleTimeString([],{hour12:false})}</span><span class="text-blue-400 font-bold mr-2">${src}:</span><span class="text-gray-300">${msg}</span>`;
+            log.prepend(div);
+        }
+        function clearMqttLog() { document.getElementById('mqttLog').innerHTML = ''; }
+    </script>
+</body>
+</html>
